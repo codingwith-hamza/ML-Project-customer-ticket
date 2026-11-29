@@ -147,7 +147,17 @@ with tab_compare:
     results = system["results"]
     st.dataframe(results.style.format({c: "{:.4f}" for c in ["Accuracy", "Precision", "Recall", "F1-Score"]}
                                       | {"Training Time (s)": "{:.2f}"}), width="stretch")
-    st.bar_chart(results.set_index("Algorithm")[["Accuracy", "Precision", "Recall", "F1-Score"]])
+    plot_df = results.melt(id_vars="Algorithm", value_vars=["Accuracy", "Precision", "Recall", "F1-Score"],
+                           var_name="Metric", value_name="Score")
+    fig_bar, ax_bar = plt.subplots(figsize=(11, 4.5))
+    sns.barplot(data=plot_df, x="Algorithm", y="Score", hue="Metric", ax=ax_bar)
+    ax_bar.set_ylim(0.9, 1.0)
+    ax_bar.set_title("Comparison of algorithms on test data (y-axis starts at 0.90)")
+    ax_bar.tick_params(axis="x", rotation=15)
+    ax_bar.legend(loc="upper left", bbox_to_anchor=(1.01, 1))
+    fig_bar.tight_layout()
+    st.pyplot(fig_bar)
+    plt.close(fig_bar)
     st.success(f"Best algorithm (highest macro F1-Score): **{best_algorithm}**")
 
     st.subheader("Confusion matrix")
