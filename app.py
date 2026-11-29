@@ -1,265 +1,191 @@
-import os
-import json
 import re
 import time
 
 import pandas as pd
 import streamlit as st
+import matplotlib.pyplot as plt
+import seaborn as sns
 from datasets import load_dataset
-from google import genai
-from openai import OpenAI
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, classification_report, confusion_matrix,
+                             f1_score, precision_score, recall_score)
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.svm import LinearSVC
+from sklearn.tree import DecisionTreeClassifier
 
 st.set_page_config(page_title="Customer Support Ticket Classifier", page_icon="🎫", layout="wide")
 
-CATEGORIES = ["api", "billing", "cancellation", "complaint", "technical", "upgrade"]
 DATASET_NAME = "cngchis/Support-Ticket-Router-12K-Cleaned"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
-GROQ_MODEL = "openai/gpt-oss-120b"
-OPENAI_MODEL = "gpt-4o-mini"
-MODEL_NAMES = ["Google gemini-3.5-flash-lite", "Groq GPT-OSS 120B", "gpt-4o-mini"]
+STOP_WORDS = set(ENGLISH_STOP_WORDS)
 
 
-def get_secret(name):
-    """Read a key from Streamlit secrets first, then environment variables."""
-    try:
-        value = st.secrets.get(name)
-        if value:
-            return value
-    except Exception:
-        pass
-    return os.getenv(name)
+# ---------- Text cleaning (same 3 steps as the notebook, Step 3) ----------
+def clean_text(text):
+    text = re.sub(r"[^a-zA-Z\s]", "", str(text))      # keep only letters and spaces
+    text = text.lower()                                # lowercase
+    return " ".join(w for w in text.split() if w not in STOP_WORDS)   # remove stopwords
 
 
-def make_prompt(ticket):
-    return f"""You are a customer support ticket classification system.
-
-Classify the customer message into exactly ONE category from this list:
-{", ".join(CATEGORIES)}
-
-Category meanings:
-- api: API usage, authentication, integration, endpoints, or SDK questions.
-- billing: charges, invoices, payments, pricing, or billing disputes.
-- cancellation: requests to cancel or stop a subscription/service.
-- complaint: general dissatisfaction or criticism not better classified by another category.
-- technical: bugs, errors, crashes, or system malfunctions.
-- upgrade: requests or questions about moving to a higher plan or adding upgraded features.
-
-Return only a JSON object in this exact format:
-{{"category": "one_category_from_the_list"}}
-
-Customer message:
-{ticket}
-"""
+def make_algorithms():
+    return {
+        "Multinomial Naive Bayes": MultinomialNB(),
+        "Logistic Regression": LogisticRegression(max_iter=1000, random_state=42),
+        "Linear SVM": LinearSVC(random_state=42),
+        "K-Nearest Neighbors": KNeighborsClassifier(n_neighbors=5),
+        "Decision Tree": DecisionTreeClassifier(random_state=42),
+        "Random Forest": RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1),
+    }
 
 
-def extract_category(response_text):
-    try:
-        parsed = json.loads(response_text)
-        prediction = str(parsed.get("category", "")).strip().lower()
-    except Exception:
-        prediction = (response_text or "").strip().lower()
-    prediction = prediction.replace(".", "").replace('"', "").replace("'", "")
-    if prediction in CATEGORIES:
-        return prediction
-    for category in CATEGORIES:
-        if category in prediction.split():
-            return category
-    for category in CATEGORIES:
-        if re.search(rf"\b{re.escape(category)}\b", prediction):
-            return category
-    return "invalid"
-
-
-@st.cache_resource
-def get_gemini_client(api_key):
-    return genai.Client(api_key=api_key)
-
-
-@st.cache_resource
-def get_groq_client(api_key):
-    return OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
-
-
-@st.cache_resource
-def get_openai_client(api_key):
-    return OpenAI(api_key=api_key)
-
-
-def predict_gemini(client, ticket):
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=make_prompt(ticket),
-        config={"temperature": 0, "response_mime_type": "application/json"},
-    )
-    return extract_category(response.text or "")
-
-
-def predict_groq(client, ticket):
-    response = client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[{"role": "user", "content": make_prompt(ticket)}],
-        temperature=0,
-    )
-    return extract_category(response.choices[0].message.content or "")
-
-
-def predict_openai(client, ticket):
-    response = client.responses.create(model=OPENAI_MODEL, input=make_prompt(ticket))
-    return extract_category(response.output_text or "")
-
-
-def predict_one(model_name, ticket, clients):
-    if model_name == "Google gemini-3.5-flash-lite":
-        if clients["gemini"] is None:
-            raise ValueError("GEMINI_API_KEY is missing.")
-        return predict_gemini(clients["gemini"], ticket)
-    if model_name == "Groq GPT-OSS 120B":
-        if clients["groq"] is None:
-            raise ValueError("GROQ_API_KEY is missing.")
-        return predict_groq(clients["groq"], ticket)
-    if model_name == "gpt-4o-mini":
-        if clients["openai"] is None:
-            raise ValueError("OPENAI_API_KEY is missing.")
-        return predict_openai(clients["openai"], ticket)
-    raise ValueError("Unknown model selected.")
-
-
-@st.cache_data(show_spinner="Loading the customer-support dataset...")
-def load_test_sample(sample_size=30):
+# ---------- Load the FULL dataset, clean it, split it, train all six models ----------
+@st.cache_resource(show_spinner="Loading the dataset and training six models (first run only)...")
+def build_system():
     dataset = load_dataset(DATASET_NAME)
-    data = dataset["train"].to_pandas()
-    required_columns = {"text", "label"}
-    if not required_columns.issubset(data.columns):
-        raise ValueError(f"Expected columns {required_columns}, found {list(data.columns)}")
-    data = data[["text", "label"]].dropna().copy()
-    data["text"] = data["text"].astype(str).str.strip()
-    data["label"] = data["label"].astype(str).str.strip().str.lower()
-    data = data[data["text"] != ""].drop_duplicates(subset=["text"]).reset_index(drop=True)
-    _, test_data = train_test_split(data, test_size=0.2, random_state=42, stratify=data["label"])
-    if len(test_data) > sample_size:
-        test_data, _ = train_test_split(test_data, train_size=sample_size, random_state=42, stratify=test_data["label"])
-    return test_data.reset_index(drop=True)
+    data = pd.concat([dataset[s].to_pandas() for s in dataset.keys()], ignore_index=True)
+    data = data[["text", "label"]].rename(columns={"text": "Ticket", "label": "Category"})
+    rows_raw = len(data)
+
+    data = data.dropna(subset=["Ticket", "Category"])
+    data["Ticket"] = data["Ticket"].astype(str).str.strip()
+    data["Category"] = data["Category"].astype(str).str.strip().str.lower()
+    data = data[data["Ticket"] != ""].drop_duplicates(subset=["Ticket"]).reset_index(drop=True)
+    data["Original"] = data["Ticket"]
+    data["Ticket"] = data["Ticket"].apply(clean_text)
+    data = data[data["Ticket"].str.strip() != ""].reset_index(drop=True)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        data["Ticket"], data["Category"], test_size=0.2, random_state=42, stratify=data["Category"])
+
+    vectorizer = TfidfVectorizer(max_features=2000)
+    X_train_tfidf = vectorizer.fit_transform(X_train)
+    X_test_tfidf = vectorizer.transform(X_test)
+
+    models, predictions, rows = {}, {}, []
+    for name, model in make_algorithms().items():
+        start = time.time()
+        model.fit(X_train_tfidf, y_train)
+        train_time = time.time() - start
+        y_pred = model.predict(X_test_tfidf)
+        models[name], predictions[name] = model, y_pred
+        rows.append({
+            "Algorithm": name,
+            "Accuracy": accuracy_score(y_test, y_pred),
+            "Precision": precision_score(y_test, y_pred, average="macro", zero_division=0),
+            "Recall": recall_score(y_test, y_pred, average="macro", zero_division=0),
+            "F1-Score": f1_score(y_test, y_pred, average="macro", zero_division=0),
+            "Training Time (s)": train_time,
+        })
+    results = pd.DataFrame(rows).sort_values("F1-Score", ascending=False).reset_index(drop=True)
+    results.index = results.index + 1
+    results.index.name = "Rank"
+
+    return {
+        "vectorizer": vectorizer, "models": models, "predictions": predictions,
+        "results": results, "y_test": y_test.reset_index(drop=True),
+        "labels": sorted(data["Category"].unique()),
+        "rows_raw": rows_raw, "rows_clean": len(data),
+        "n_train": len(X_train), "n_test": len(X_test),
+        "counts": data["Category"].value_counts(),
+        "sample": data[["Original", "Category"]].rename(columns={"Original": "Ticket"}).head(10),
+    }
+
+
+def predict_ticket(system, algorithm, ticket):
+    vector = system["vectorizer"].transform([clean_text(ticket)])
+    return system["models"][algorithm].predict(vector)[0]
 
 
 st.title("🎫 Customer Support Ticket Classification")
-st.write("Compare three pretrained LLMs from Google, Groq and OpenAI on the same customer-support tickets.")
+st.write("Feature extraction (**TF-IDF**) + six machine-learning algorithms, trained and compared on the full support-ticket dataset.")
 
-with st.sidebar:
-    st.header("API configuration")
-    st.caption("Add the three keys in Streamlit Secrets. Never commit API keys to GitHub.")
-    gemini_key = get_secret("GEMINI_API_KEY")
-    groq_key = get_secret("GROQ_API_KEY") or get_secret("XAI_API_KEY")
-    openai_key = get_secret("OPENAI_API_KEY")
-    for label, key in [("Gemini", gemini_key), ("Groq", groq_key), ("OpenAI", openai_key)]:
-        if key:
-            st.success(f"{label} key found")
-        else:
-            st.warning(f"{label} key missing")
+try:
+    system = build_system()
+except Exception as error:
+    st.error(f"Could not load the dataset or train the models: {error}")
+    st.stop()
 
-clients = {
-    "gemini": get_gemini_client(gemini_key) if gemini_key else None,
-    "groq": get_groq_client(groq_key) if groq_key else None,
-    "openai": get_openai_client(openai_key) if openai_key else None,
-}
+best_algorithm = system["results"].iloc[0]["Algorithm"]
+algorithm_names = list(system["models"].keys())
 
-tab_classify, tab_evaluate, tab_about = st.tabs(["Classify a ticket", "Compare model performance", "About"])
+tab_classify, tab_compare, tab_data, tab_about = st.tabs(
+    ["Classify a ticket", "Compare algorithms", "Dataset", "About"])
 
 with tab_classify:
     st.subheader("Classify a customer-support ticket")
-    ticket = st.text_area("Customer message", placeholder="Example: I was charged twice for my monthly subscription.", height=130)
-    selected_model = st.selectbox("Choose an LLM", MODEL_NAMES)
+    ticket = st.text_area("Customer message", height=130,
+                          placeholder="Example: I was charged twice for my monthly subscription.")
+    default_index = algorithm_names.index(best_algorithm)
+    chosen = st.selectbox("Choose an algorithm", algorithm_names, index=default_index,
+                          help="The best algorithm (highest F1-Score) is selected by default.")
     if st.button("Classify ticket", type="primary"):
         if not ticket.strip():
             st.error("Please enter a customer message.")
+        elif not clean_text(ticket).strip():
+            st.error("The message has no usable words after cleaning. Please write a longer message.")
         else:
-            try:
-                with st.spinner(f"{selected_model} is classifying the ticket..."):
-                    prediction = predict_one(selected_model, ticket.strip(), clients)
-                st.success(f"Predicted category: **{prediction}**")
-            except Exception as error:
-                st.error(f"Prediction failed: {error}")
+            st.success(f"Predicted category: **{predict_ticket(system, chosen, ticket.strip())}**")
+            st.caption(f"Cleaned text used by the model: {clean_text(ticket)}")
 
     st.divider()
-    st.subheader("Compare all three models on the same ticket")
-    if st.button("Run three-model comparison"):
-        if not ticket.strip():
+    st.subheader("Compare all six algorithms on the same ticket")
+    if st.button("Run six-algorithm comparison"):
+        if not clean_text(ticket).strip():
             st.error("Please enter a customer message first.")
         else:
-            rows = []
-            progress = st.progress(0)
-            for index, model_name in enumerate(MODEL_NAMES):
-                try:
-                    prediction = predict_one(model_name, ticket.strip(), clients)
-                    rows.append({"Provider / Model": model_name, "Prediction": prediction})
-                except Exception as error:
-                    rows.append({"Provider / Model": model_name, "Prediction": f"Error: {error}"})
-                progress.progress((index + 1) / len(MODEL_NAMES))
-            st.dataframe(pd.DataFrame(rows), use_container_width=True)
+            rows = [{"Algorithm": n, "Prediction": predict_ticket(system, n, ticket.strip())}
+                    for n in algorithm_names]
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
-with tab_evaluate:
-    st.subheader("Evaluate on labelled test tickets")
-    st.write("Each model receives the exact same held-out ticket sample. API calls may incur charges.")
-    sample_size = st.slider("Number of test tickets", 10, 60, 20, step=10)
-    if st.button("Evaluate all three models", type="primary"):
-        try:
-            evaluation_data = load_test_sample(sample_size)
-            st.write(f"Evaluating {len(evaluation_data)} tickets across three models ({len(evaluation_data) * 3} total model calls).")
-            metric_rows = []
-            progress = st.progress(0)
-            status = st.empty()
-            total = len(MODEL_NAMES) * len(evaluation_data)
-            completed = 0
-            for model_name in MODEL_NAMES:
-                predictions = []
-                status.write(f"Evaluating {model_name}...")
-                for message in evaluation_data["text"]:
-                    try:
-                        prediction = predict_one(model_name, message, clients)
-                    except Exception as error:
-                        prediction = "api_error"
-                        st.warning(f"{model_name} request failed: {error}")
-                    predictions.append(prediction)
-                    completed += 1
-                    progress.progress(completed / total)
-                    time.sleep(0.3)
-                valid = [(actual, pred) for actual, pred in zip(evaluation_data["label"], predictions) if pred in CATEGORIES]
-                if valid:
-                    actual, predicted = zip(*valid)
-                    metric_rows.append({
-                        "Model": model_name,
-                        "Valid predictions": len(valid),
-                        "Accuracy": accuracy_score(actual, predicted),
-                        "Macro precision": precision_score(actual, predicted, labels=CATEGORIES, average="macro", zero_division=0),
-                        "Macro recall": recall_score(actual, predicted, labels=CATEGORIES, average="macro", zero_division=0),
-                        "Macro F1": f1_score(actual, predicted, labels=CATEGORIES, average="macro", zero_division=0),
-                    })
-                else:
-                    metric_rows.append({"Model": model_name, "Valid predictions": 0, "Accuracy": 0, "Macro precision": 0, "Macro recall": 0, "Macro F1": 0})
-            status.success("Evaluation complete.")
-            comparison = pd.DataFrame(metric_rows).sort_values("Macro F1", ascending=False)
-            st.dataframe(comparison.style.format({"Accuracy": "{:.3f}", "Macro precision": "{:.3f}", "Macro recall": "{:.3f}", "Macro F1": "{:.3f}"}), use_container_width=True)
-            st.bar_chart(comparison.set_index("Model")[["Accuracy", "Macro precision", "Macro recall", "Macro F1"]])
-            st.success(f"Highest macro F1-score: {comparison.iloc[0]['Model']}")
-            st.caption("API errors and invalid category outputs are excluded. Compare the valid-prediction counts as well as the scores.")
-        except Exception as error:
-            st.error(f"Evaluation failed: {error}")
+with tab_compare:
+    st.subheader("Evaluation on the held-out test tickets")
+    st.write(f"Trained on **{system['n_train']:,}** tickets and tested on **{system['n_test']:,}** tickets "
+             f"(80% / 20% stratified split). Every algorithm uses the same test set.")
+    results = system["results"]
+    st.dataframe(results.style.format({c: "{:.4f}" for c in ["Accuracy", "Precision", "Recall", "F1-Score"]}
+                                      | {"Training Time (s)": "{:.2f}"}), width="stretch")
+    st.bar_chart(results.set_index("Algorithm")[["Accuracy", "Precision", "Recall", "F1-Score"]])
+    st.success(f"Best algorithm (highest macro F1-Score): **{best_algorithm}**")
+
+    st.subheader("Confusion matrix")
+    selected = st.selectbox("Algorithm", algorithm_names, index=default_index, key="cm_algorithm")
+    cm = confusion_matrix(system["y_test"], system["predictions"][selected], labels=system["labels"])
+    fig, ax = plt.subplots(figsize=(7, 5))
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False,
+                xticklabels=system["labels"], yticklabels=system["labels"], ax=ax)
+    ax.set_xlabel("Predicted category")
+    ax.set_ylabel("Actual category")
+    ax.set_title(selected)
+    st.pyplot(fig)
+    plt.close(fig)
+    with st.expander("Detailed classification report"):
+        st.code(classification_report(system["y_test"], system["predictions"][selected], digits=4))
+
+with tab_data:
+    st.subheader("Dataset")
+    st.write(f"**{system['rows_raw']:,}** rows downloaded; **{system['rows_clean']:,}** used after removing "
+             f"missing values, duplicates and empty tickets.")
+    st.bar_chart(system["counts"])
+    st.write("First 10 tickets:")
+    st.dataframe(system["sample"], width="stretch", hide_index=True)
 
 with tab_about:
-    st.markdown("""
-    **Problem:** Multi-class classification of English customer-support tickets.
+    st.markdown(f"""
+**Problem:** Multi-class text classification of English customer-support tickets (unstructured text data).
 
-    **Labels:** `api`, `billing`, `cancellation`, `complaint`, `technical`, `upgrade`.
+**Categories:** {", ".join(f"`{c}`" for c in system["labels"])}.
 
-    **Models compared:**
-    - Google gemini-3.5-flash-lite (`gemini-3.5-flash-lite`)
-    - Groq GPT-OSS 120B (`openai/gpt-oss-120b`)
-    - OpenAI GPT-4o mini (`gpt-4o-mini`)
+**Technique:** Feature extraction with a **TF-IDF vectorizer** (2000 most frequent word uni-grams).
 
-    **Evaluation:** Accuracy, macro precision, macro recall and macro F1-score.
+**Algorithms compared:** Multinomial Naive Bayes, Logistic Regression, Linear SVM, K-Nearest Neighbors,
+Decision Tree and Random Forest.
 
-    **Dataset:** [Support-Ticket-Router-12K-Cleaned](https://huggingface.co/datasets/cngchis/Support-Ticket-Router-12K-Cleaned)
+**Evaluation:** 80% / 20% stratified train-test split on the full dataset; accuracy and macro precision, recall and F1-Score.
 
-    The dataset is synthetically generated. This application uses pretrained models through APIs; it does not fine-tune them.
-    """)
+**Dataset:** [Support-Ticket-Router-12K-Cleaned](https://huggingface.co/datasets/{DATASET_NAME}) (synthetically generated, English).
+
+**Developer:** Ameer Hamza (FA24-BSE-020), COMSATS University Islamabad, Lahore Campus.
+""")
