@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import time
 
 import pandas as pd
@@ -14,10 +15,10 @@ st.set_page_config(page_title="Customer Support Ticket Classifier", page_icon="ð
 
 CATEGORIES = ["api", "billing", "cancellation", "complaint", "technical", "upgrade"]
 DATASET_NAME = "cngchis/Support-Ticket-Router-12K-Cleaned"
-GEMINI_MODEL = "gemini-2.5-flash-lite"
-GROK_MODEL = "grok-4.7"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GROQ_MODEL = "openai/gpt-oss-120b"
 OPENAI_MODEL = "gpt-4o-mini"
-MODEL_NAMES = ["Google gemini-2.5-flash-lite", "xAI Grok 4.7", "gpt-4o-mini"]
+MODEL_NAMES = ["Google gemini-3.5-flash-lite", "Groq GPT-OSS 120B", "gpt-4o-mini"]
 
 
 def get_secret(name):
@@ -65,6 +66,9 @@ def extract_category(response_text):
     for category in CATEGORIES:
         if category in prediction.split():
             return category
+    for category in CATEGORIES:
+        if re.search(rf"\b{re.escape(category)}\b", prediction):
+            return category
     return "invalid"
 
 
@@ -74,8 +78,8 @@ def get_gemini_client(api_key):
 
 
 @st.cache_resource
-def get_xai_client(api_key):
-    return OpenAI(api_key=api_key, base_url="https://api.x.ai/v1")
+def get_groq_client(api_key):
+    return OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
 
 
 @st.cache_resource
@@ -92,9 +96,13 @@ def predict_gemini(client, ticket):
     return extract_category(response.text or "")
 
 
-def predict_grok(client, ticket):
-    response = client.responses.create(model=GROK_MODEL, input=make_prompt(ticket))
-    return extract_category(response.output_text or "")
+def predict_groq(client, ticket):
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[{"role": "user", "content": make_prompt(ticket)}],
+        temperature=0,
+    )
+    return extract_category(response.choices[0].message.content or "")
 
 
 def predict_openai(client, ticket):
@@ -103,14 +111,14 @@ def predict_openai(client, ticket):
 
 
 def predict_one(model_name, ticket, clients):
-    if model_name == "Google Gemini 3.8 Flash":
+    if model_name == "Google gemini-3.5-flash-lite":
         if clients["gemini"] is None:
             raise ValueError("GEMINI_API_KEY is missing.")
         return predict_gemini(clients["gemini"], ticket)
-    if model_name == "xAI Grok 4.7":
-        if clients["xai"] is None:
-            raise ValueError("XAI_API_KEY is missing.")
-        return predict_grok(clients["xai"], ticket)
+    if model_name == "Groq GPT-OSS 120B":
+        if clients["groq"] is None:
+            raise ValueError("GROQ_API_KEY is missing.")
+        return predict_groq(clients["groq"], ticket)
     if model_name == "gpt-4o-mini":
         if clients["openai"] is None:
             raise ValueError("OPENAI_API_KEY is missing.")
@@ -136,15 +144,15 @@ def load_test_sample(sample_size=30):
 
 
 st.title("ðŸŽ« Customer Support Ticket Classification")
-st.write("Compare three pretrained LLMs from Google, xAI and OpenAI on the same customer-support tickets.")
+st.write("Compare three pretrained LLMs from Google, Groq and OpenAI on the same customer-support tickets.")
 
 with st.sidebar:
     st.header("API configuration")
     st.caption("Add the three keys in Streamlit Secrets. Never commit API keys to GitHub.")
     gemini_key = get_secret("GEMINI_API_KEY")
-    xai_key = get_secret("XAI_API_KEY")
+    groq_key = get_secret("GROQ_API_KEY") or get_secret("XAI_API_KEY")
     openai_key = get_secret("OPENAI_API_KEY")
-    for label, key in [("Gemini", gemini_key), ("Grok / xAI", xai_key), ("OpenAI", openai_key)]:
+    for label, key in [("Gemini", gemini_key), ("Groq", groq_key), ("OpenAI", openai_key)]:
         if key:
             st.success(f"{label} key found")
         else:
@@ -152,7 +160,7 @@ with st.sidebar:
 
 clients = {
     "gemini": get_gemini_client(gemini_key) if gemini_key else None,
-    "xai": get_xai_client(xai_key) if xai_key else None,
+    "groq": get_groq_client(groq_key) if groq_key else None,
     "openai": get_openai_client(openai_key) if openai_key else None,
 }
 
@@ -245,9 +253,9 @@ with tab_about:
     **Labels:** `api`, `billing`, `cancellation`, `complaint`, `technical`, `upgrade`.
 
     **Models compared:**
-    - Google Gemini 3.8 Flash (`gemini-3.8-flash`)
-    - xAI Grok 4.7 (`grok-4.7`)
-    - OpenAI (`gpt-4o-mini`)
+    - Google gemini-3.5-flash-lite (`gemini-3.5-flash-lite`)
+    - Groq GPT-OSS 120B (`openai/gpt-oss-120b`)
+    - OpenAI GPT-4o mini (`gpt-4o-mini`)
 
     **Evaluation:** Accuracy, macro precision, macro recall and macro F1-score.
 
