@@ -1,6 +1,7 @@
 streamlit
 datasets
-google-genai
-openai
 scikit-learn
 pandas
+matplotlib
+seaborn
+
