@@ -14,10 +14,10 @@ st.set_page_config(page_title="Customer Support Ticket Classifier", page_icon="ð
 
 CATEGORIES = ["api", "billing", "cancellation", "complaint", "technical", "upgrade"]
 DATASET_NAME = "cngchis/Support-Ticket-Router-12K-Cleaned"
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL = "gemini-2.5-flash-lite"
 GROK_MODEL = "grok-4.7"
 OPENAI_MODEL = "gpt-4o-mini"
-MODEL_NAMES = ["Google Gemini 3.8 Flash", "xAI Grok 4.7", "gpt-4o-mini"]
+MODEL_NAMES = ["Google gemini-2.5-flash-lite", "xAI Grok 4.7", "gpt-4o-mini"]
 
 
 def get_secret(name):
